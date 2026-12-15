@@ -72,6 +72,33 @@ class TestPostsubmitBucket:
         )
 
 
+class TestOteTestNameConfig:
+    """Config-driven checks for standard OTE test-name compatibility."""
+
+    def test_suite_filter_uses_sig_windows_marker(self, config):
+        assert config['tracking']['test_suite_filter'] == 'sig-windows'
+
+    def test_ote_test_id_pattern_matches_structured_name(self, config):
+        import re
+
+        pattern = config['collector']['gcsweb']['ote_test_id_pattern']
+        name = (
+            '[OTP][sig-windows] Windows_Containers '
+            'Author:rrasouli-Longduration-Smokerun-Medium-79100-'
+            'Test description'
+        )
+        match = re.search(pattern, name)
+
+        assert match is not None
+        assert match.group(1) == '79100'
+
+    def test_ote_test_id_pattern_rejects_unstructured_number(self, config):
+        import re
+
+        pattern = config['collector']['gcsweb']['ote_test_id_pattern']
+        assert re.search(pattern, '[sig-windows] retry after 20261 seconds') is None
+
+
 class TestNoWildcardsInGcswebJobNames:
     """Config-driven test: gcsweb job_names must not contain wildcards
     (AGENTS.md rule 25).

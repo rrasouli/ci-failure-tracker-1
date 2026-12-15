@@ -272,6 +272,10 @@ collector:
         - '"version"\s*:\s*"(\d+\.\d+\.\d+-[0-9a-f]+)"'
         - 'operator\s+version\s+(\d+\.\d+\.\d+-[0-9a-f]+)'
 
+    # OTE test names can carry the Polarion ID as a structured bare number
+    # instead of an OCP-XXXXX token. The capture group is normalized to OCP-.
+    ote_test_id_pattern: 'Author:[^-]+-(?:[A-Za-z][A-Za-z0-9]*-)*(?:Critical|High|Medium|Low)-(\d{5})-'
+
   # prow_mcp configuration (POC - uses prow-mcp-server)
   prow_mcp:
     # MCP server URL (run prow-mcp-server separately)
@@ -334,7 +338,7 @@ tracking:
   # CUSTOMIZE: Test suite filter - only collect tests matching this pattern
   #
   # Examples for different teams:
-  #   - Windows Containers: "Windows_Containers"
+  #   - Windows OTE:        "sig-windows"
   #   - Networking:         "Networking"
   #   - Storage:            "Storage"
   #   - Leave empty to collect all tests (no filter)
@@ -342,7 +346,7 @@ tracking:
   # The filter checks if this string appears in the raw test name/description
   # before any processing. This helps exclude unrelated test suites.
   # ========================================================================
-  test_suite_filter: "Windows_Containers"
+  test_suite_filter: "sig-windows"
 
   # Source repository URL for Build Health commit links
   source_repo_url: "https://github.com/openshift/windows-machine-config-operator"

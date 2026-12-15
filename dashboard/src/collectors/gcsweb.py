@@ -50,6 +50,11 @@ class GCSWebLinkParser(HTMLParser):
 class GCSWebCollector(BaseCollector):
     """Collector for gcsweb web interface"""
 
+    DEFAULT_OTE_TEST_ID_PATTERN = (
+        r'Author:[^-]+-(?:[A-Za-z][A-Za-z0-9]*-)*'
+        r'(?:Critical|High|Medium|Low)-(\d{5})-'
+    )
+
     def __init__(self, config: Dict[str, Any]):
         super().__init__(config)
 
@@ -763,6 +768,22 @@ class GCSWebCollector(BaseCollector):
         """
         ocp_match = re.search(r'OCP-\d+', raw_name)
 
+        if not ocp_match:
+            pattern = self.config.get(
+                'ote_test_id_pattern', self.DEFAULT_OTE_TEST_ID_PATTERN)
+            try:
+                ote_match = re.search(pattern, raw_name)
+            except re.error:
+                logger.warning("[gcsweb] Invalid ote_test_id_pattern")
+                ote_match = None
+            if ote_match:
+                test_id = f"OCP-{ote_match.group(1)}"
+                description = raw_name[ote_match.end(1):]
+                description = re.sub(r'^[:\-\s]+', '', description)
+                description = re.sub(r'[:\-\s]*\[[\w-]+\]', '',
+                                     description)
+                return test_id, (description.strip() or test_id)
+
         if ocp_match:
             test_id = ocp_match.group(0)
 
@@ -1219,6 +1240,17 @@ class GCSWebCollector(BaseCollector):
         deck_url = self._get_deck_url_for_bucket(bucket)
         return f"{deck_url}/view/gs/{bucket}/{relative}"
 
+    @staticmethod
+    def _count_test_results(results: List[TestResult]) -> tuple:
+        """Return total, passed, failed, and skipped retained tests."""
+        total = len(results)
+        passed = sum(r.status == TestStatus.PASSED for r in results)
+        failed = sum(
+            r.status in (TestStatus.FAILED, TestStatus.ERROR)
+            for r in results)
+        skipped = sum(r.status == TestStatus.SKIPPED for r in results)
+        return total, passed, failed, skipped
+
     def _process_run_single_pass(
         self,
         run: Dict[str, Any],
@@ -1263,26 +1295,9 @@ class GCSWebCollector(BaseCollector):
 
         junit_files = self._fetch_junit_xml_files(run['path'])
 
-        total_tests = 0
-        passed_tests = 0
-        failed_tests = 0
-        skipped_tests = 0
         all_results = []
 
         for junit_root, xml_path in junit_files:
-            all_suites = []
-            if junit_root.tag == 'testsuite':
-                all_suites.append(junit_root)
-            all_suites.extend(junit_root.findall('.//testsuite'))
-
-            for testsuite in all_suites:
-                if testsuite.findall('testsuite'):
-                    continue
-                total_tests += int(testsuite.get('tests', 0))
-                failed_tests += int(testsuite.get('failures', 0))
-                failed_tests += int(testsuite.get('errors', 0))
-                skipped_tests += int(testsuite.get('skipped', 0))
-
             log_url = self._derive_log_url(xml_path)
             results = self._parse_junit_xml(
                 junit_root, run['job_name'], run['build_id'], metadata,
@@ -1292,7 +1307,8 @@ class GCSWebCollector(BaseCollector):
                 r.timestamp = timestamp
             all_results.extend(results)
 
-        passed_tests = total_tests - failed_tests - skipped_tests
+        total_tests, passed_tests, failed_tests, skipped_tests = (
+            self._count_test_results(all_results))
 
         operator_version = self._fetch_operator_version_from_csv(run['path'])
 
@@ -1416,29 +1432,13 @@ class GCSWebCollector(BaseCollector):
         # Fetch JUnit XML to count tests
         junit_files = self._fetch_junit_xml_files(run['path'])
 
-        total_tests = 0
-        passed_tests = 0
-        failed_tests = 0
-        skipped_tests = 0
-
+        retained_results = []
         for junit_root, _xml_path in junit_files:
-            # Collect all testsuite elements, including the root if it is one.
-            all_suites = []
-            if junit_root.tag == 'testsuite':
-                all_suites.append(junit_root)
-            all_suites.extend(junit_root.findall('.//testsuite'))
+            retained_results.extend(self._parse_junit_xml(
+                junit_root, run['job_name'], run['build_id'], metadata))
 
-            for testsuite in all_suites:
-                # Skip parent testsuites that contain child testsuites to
-                # avoid double-counting aggregated counts with children.
-                if testsuite.findall('testsuite'):
-                    continue
-                total_tests += int(testsuite.get('tests', 0))
-                failed_tests += int(testsuite.get('failures', 0))
-                failed_tests += int(testsuite.get('errors', 0))
-                skipped_tests += int(testsuite.get('skipped', 0))
-
-        passed_tests = total_tests - failed_tests - skipped_tests
+        total_tests, passed_tests, failed_tests, skipped_tests = (
+            self._count_test_results(retained_results))
 
         # Overall job status
         result = finished.get('result', 'UNKNOWN')

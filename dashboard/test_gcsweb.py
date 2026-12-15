@@ -20,7 +20,8 @@ import pytest
 import yaml
 
 from src.collectors.gcsweb import GCSWebCollector
-from src.collectors.base import TestStatus
+from src.collectors.base import JobRun, TestResult as CollectorTestResult, TestStatus
+from src.storage.database import DashboardDatabase
 
 
 @pytest.fixture
@@ -719,6 +720,46 @@ class TestProcessRunSinglePassJobType:
         assert 'pr-logs/pull' in job_run.job_url
         assert job_run.version == '4.21'
 
+    def test_counts_only_tests_retained_by_suite_filter(self):
+        collector = GCSWebCollector({
+            'url': 'https://example.com',
+            'bucket': 'test',
+            'test_suite_filter': 'sig-windows',
+        })
+        run = {
+            'job_name': 'branch-ci-repo-main-ote-aws',
+            'build_id': '123',
+            'path': '/gcs/test/logs/job/123',
+            'timestamp': None,
+        }
+        finished = {
+            'timestamp': 1720500000,
+            'result': 'SUCCESS',
+            'duration': 100,
+        }
+        root = ET.fromstring(
+            '<testsuite tests="2" failures="1">'
+            '<testcase name="[sig-windows] lifecycle OCP-91035"/>'
+            '<testcase name="[sig-network] unrelated OCP-99999">'
+            '<failure message="not a Windows test"/>'
+            '</testcase>'
+            '</testsuite>')
+
+        with patch.object(collector, '_fetch_finished_json',
+                          return_value=finished), \
+                patch.object(collector, '_fetch_junit_xml_files',
+                             return_value=[(root, '/junit.xml')]), \
+                patch.object(collector, '_fetch_operator_version_from_csv',
+                             return_value='11.1.0'):
+            job_run, test_results = collector._process_run_single_pass(run)
+
+        assert [result.test_name for result in test_results] == ['OCP-91035']
+        assert job_run.total_tests == 1
+        assert job_run.passed_tests == 1
+        assert job_run.failed_tests == 0
+        assert job_run.skipped_tests == 0
+        assert job_run.pass_rate == 100.0
+
     def test_date_filtering_skips_old_pr_builds(self, collector):
         """Runs outside the date range are skipped when dates are supplied."""
         # finished.json timestamp: 2024-07-09 (old)
@@ -780,6 +821,188 @@ class TestProcessRunSinglePassJobType:
                 result = collector._process_run_single_pass(run)
 
         assert result is not None
+
+
+class TestOteIncrementalRepair:
+    """Legacy OTE rows are reprocessed once and then skipped normally."""
+
+    @staticmethod
+    def _job_run(build_id, total_tests, status=TestStatus.PASSED):
+        return JobRun(
+            job_name='branch-ci-repo-main-ote-aws',
+            build_id=build_id,
+            status=status,
+            timestamp=datetime.now(),
+            duration_seconds=60,
+            version='5.1',
+            platform='aws',
+            total_tests=total_tests,
+            passed_tests=total_tests if status == TestStatus.PASSED else 0,
+            failed_tests=0 if status == TestStatus.PASSED else total_tests,
+            skipped_tests=0,
+            operator_version='11.1.0',
+        )
+
+    @staticmethod
+    def _test_result(build_id, test_name, status=TestStatus.PASSED):
+        return CollectorTestResult(
+            test_name=test_name,
+            test_description='test',
+            status=status,
+            timestamp=datetime.now(),
+            duration_seconds=1,
+            error_message='failed' if status == TestStatus.FAILED else None,
+            job_name='branch-ci-repo-main-ote-aws',
+            build_id=build_id,
+            version='5.1',
+            platform='aws',
+        )
+
+    def test_only_complete_or_legitimate_zero_test_builds_are_skipped(
+            self, tmp_path):
+        database = DashboardDatabase(str(tmp_path / 'dashboard.db'))
+        database.insert_job_runs([
+            self._job_run('complete', 1),
+            self._job_run('legacy-raw', 1),
+            self._job_run('missing-results', 5),
+            self._job_run('zero-tests', 0),
+        ])
+        database.insert_test_results([
+            self._test_result('complete', 'OCP-91035'),
+            self._test_result('legacy-raw',
+                              'Author:rrasouli-Medium-90117-Test'),
+        ])
+
+        existing = database.get_existing_build_ids()
+
+        assert existing == {
+            ('branch-ci-repo-main-ote-aws', 'complete'),
+            ('branch-ci-repo-main-ote-aws', 'zero-tests'),
+        }
+        database.close()
+
+    def test_job_filter_still_applies_to_complete_builds(self, tmp_path):
+        database = DashboardDatabase(str(tmp_path / 'dashboard.db'))
+        database.insert_job_runs([
+            self._job_run('complete', 1),
+            JobRun(
+                job_name='other-job', build_id='other',
+                status=TestStatus.PASSED, timestamp=datetime.now(),
+                duration_seconds=1, version='5.1', platform='aws',
+                total_tests=0, passed_tests=0, failed_tests=0,
+                skipped_tests=0,
+            ),
+        ])
+        database.insert_test_results([
+            self._test_result('complete', 'OCP-91035'),
+        ])
+
+        existing = database.get_existing_build_ids(
+            ['branch-ci-repo-main-ote-aws'])
+
+        assert existing == {
+            ('branch-ci-repo-main-ote-aws', 'complete'),
+        }
+        database.close()
+
+    def test_raw_legacy_failure_is_not_used_for_build_health(
+            self, tmp_path):
+        database = DashboardDatabase(str(tmp_path / 'dashboard.db'))
+        database.insert_job_runs([
+            self._job_run('legacy-failure', 1, TestStatus.FAILED),
+        ])
+        database.insert_test_results([
+            self._test_result(
+                'legacy-failure',
+                'Author:rrasouli-Medium-90117-Test',
+                TestStatus.FAILED),
+        ])
+
+        details = database.get_build_health_details(
+            '11.1.0', 'aws', version='5.1')
+
+        assert len(details) == 1
+        assert details[0]['classification'] == 'incomplete'
+        assert details[0]['failed_tests'] == []
+        database.close()
+
+
+class TestOteTestNames:
+    """OTE names use sig markers and may omit the OCP- ID prefix."""
+
+    def test_author_before_smokerun_id_is_normalized(self, collector):
+        raw = (
+            '[OTP][sig-windows] Windows_Containers '
+            'Author:rrasouli-Smokerun-Medium-79100-'
+            'Horizontal Pod Autoscaling with Windows containers'
+        )
+
+        test_id, description = collector._extract_test_name(raw)
+
+        assert test_id == 'OCP-79100'
+        assert description == (
+            'Horizontal Pod Autoscaling with Windows containers')
+
+    def test_author_after_smokerun_id_is_normalized(self, collector):
+        raw = (
+            '[OTP][sig-windows] Windows_Containers '
+            'Smokerun-Author:rrasouli-Medium-42204-'
+            'Create Windows pod with a Projected Volume'
+        )
+
+        test_id, description = collector._extract_test_name(raw)
+
+        assert test_id == 'OCP-42204'
+        assert description == 'Create Windows pod with a Projected Volume'
+
+    @pytest.mark.parametrize(('raw', 'expected_id'), [
+        (
+            'Author:rrasouli-Longduration-Smokerun-Medium-76765-'
+            'WICD Remove Services',
+            'OCP-76765',
+        ),
+        (
+            'Author:rrasouli-Medium-90117-[tls-adherence]-'
+            'WMCO metrics endpoint uses default TLS profile',
+            'OCP-90117',
+        ),
+        (
+            'Longduration-Author:rrasouli-NonPreRelease-High-37096-'
+            'Schedule Windows workloads with multiple OS variants',
+            'OCP-37096',
+        ),
+    ])
+    def test_metadata_variants_are_normalized(
+            self, collector, raw, expected_id):
+        test_id, _description = collector._extract_test_name(raw)
+
+        assert test_id == expected_id
+
+    def test_unstructured_bare_number_is_not_treated_as_test_id(
+            self, collector):
+        raw = '[sig-windows] retry after 20261 seconds'
+
+        test_id, description = collector._extract_test_name(raw)
+
+        assert test_id == raw
+        assert description == raw
+
+    def test_sig_windows_filter_accepts_new_ote_name(self):
+        collector = GCSWebCollector({
+            'url': 'https://example.com',
+            'bucket': 'test',
+            'test_suite_filter': 'sig-windows',
+        })
+        root = ET.fromstring(
+            '<testsuite>'
+            '<testcase name="[sig-windows] lifecycle OCP-91035"/>'
+            '<testcase name="[sig-network] unrelated OCP-99999"/>'
+            '</testsuite>')
+
+        results = collector._parse_junit_xml(
+            root, 'job', 'build', {'version': '5.1', 'platform': 'aws'})
+
+        assert [result.test_name for result in results] == ['OCP-91035']
 
 
 class TestExtractTestNameLeadingHyphen:

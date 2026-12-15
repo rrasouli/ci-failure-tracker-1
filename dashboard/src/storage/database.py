@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 
-from collectors.base import JobRun, TestResult, TestStatus
+from collectors.base import JobRun, TestResult
 
 logger = logging.getLogger(__name__)
 
@@ -346,16 +346,34 @@ class DashboardDatabase:
         return inserted
 
     def get_existing_build_ids(self, job_names: List[str] = None) -> set:
-        """Return set of (job_name, build_id) tuples already stored."""
+        """Return builds whose retained test collection is complete.
+
+        Older OTE collection stored aggregate JUnit counts before applying
+        the suite filter, so some builds have nonzero ``total_tests`` but no
+        normalized OCP test rows. Exclude those builds from the incremental
+        skip set once so the current collector can repair them. A legitimate
+        zero-test build remains complete and is not retried indefinitely.
+        """
         cursor = self.conn.cursor()
+        query = """
+            SELECT jr.job_name, jr.build_id
+            FROM job_runs jr
+            WHERE (
+                jr.total_tests = 0
+                OR EXISTS (
+                    SELECT 1 FROM test_results tr
+                    WHERE tr.job_name = jr.job_name
+                    AND tr.build_id = jr.build_id
+                    AND tr.test_name LIKE 'OCP-%'
+                )
+            )
+        """
+        params = []
         if job_names:
             placeholders = ','.join('?' * len(job_names))
-            cursor.execute(
-                f"SELECT job_name, build_id FROM job_runs WHERE job_name IN ({placeholders})",
-                job_names
-            )
-        else:
-            cursor.execute("SELECT job_name, build_id FROM job_runs")
+            query += f" AND jr.job_name IN ({placeholders})"
+            params.extend(job_names)
+        cursor.execute(query, params)
         return {(row['job_name'], row['build_id']) for row in cursor.fetchall()}
 
     def get_daily_pass_rates(
@@ -983,6 +1001,7 @@ class DashboardDatabase:
                 FROM test_results
                 WHERE (job_name, build_id) IN (VALUES {placeholders})
                 AND status = 'failed'
+                AND test_name LIKE 'OCP-%'
             """, batch_params)
 
             # Group results by (job_name, build_id)
@@ -1136,6 +1155,7 @@ class DashboardDatabase:
                 FROM test_results
                 WHERE (job_name, build_id) IN (VALUES {placeholders})
                 AND status = 'failed'
+                AND test_name LIKE 'OCP-%'
             """, batch_params)
 
             for row in cursor.fetchall():
